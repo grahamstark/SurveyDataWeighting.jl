@@ -1,152 +1,164 @@
+"""
+Generates survey weights that hit a set of target totals while staying as close as
+possible to a set of initial weights.
+
+Implements the calibration methods in:
+
+* Deville, J.-C. and C.-E. Särndal (1992), "Calibration Estimators in Survey Sampling",
+  *Journal of the American Statistical Association* 87(418), 376–82;
+* Creedy, J. (2003), "Survey Reweighting for Tax Microsimulation Modelling",
+  New Zealand Treasury Working Paper 03/17.
+
+The main entry point is [`do_reweighting`](@ref). Any failure throws an exception:
+an `ArgumentError` or `DimensionMismatch` for bad input, or a [`WeightingError`](@ref)
+if no weights can be found.
+"""
 module SurveyDataWeighting
 
 using LinearAlgebra
-using Base.Threads
-using LinearSolve # see: https://live.juliacon.org/talk/RUQAHC
-using TableTraits
-using DataFrames
+using Tables
 
-using Base.Threads
-
-export do_chi_square_reweighting, do_reweighting
-export DistanceFunctionType, chi_square, constrained_chi_square, d_and_s_constrained, d_and_s_type_a, d_and_s_type_b
+export do_chi_square_reweighting, do_reweighting, WeightingError
+export DistanceFunctionType, chi_square, bounded_chi_square, bounded_raking,
+    hellinger, empirical_likelihood, raking
 
 """
-   Implements the micro data weighting procedures from:
-   * Creedy 2003 http://www.treasury.govt.nz/publications/research-policy/wp/2003/03-17/twp03-17.pdf
-   * Creedy 2003  http://www.business.curtin.edu.au/files/creedy2.pdf
-   * Jean-Claude Deville and Carl-Erik Sarndal http://www.jstor.org/stable/2290268
+The measure of distance between the initial and final weights that
+[`do_reweighting`](@ref) minimises. Here `s` is an initial weight, `w` the final
+weight, and `g = w/s`.
+
+* `chi_square`: `(w - s)²/2s`, Deville and Särndal's linear case. Has a closed-form
+  solution, but weights can be negative.
+* `bounded_chi_square`: chi-square, with `g` kept between `lower_multiple` and
+  `upper_multiple` (Deville and Särndal's truncated linear case). Formerly
+  `constrained_chi_square`.
+* `raking`: `w log(w/s) - w + s`, the Kullback–Leibler (minimum information loss)
+  distance, giving `g = exp(u)`. Weights are always positive but have no upper limit.
+  When the targets are counts in categories, this gives the same weights as
+  iterative proportional fitting.
+* `bounded_raking`: Deville and Särndal's "logit" case, which keeps `g` strictly
+  between `lower_multiple` and `upper_multiple`. As the limits widen towards 0 and ∞,
+  it becomes `raking`. Formerly `d_and_s_constrained`.
+* `hellinger`: `2(√w - √s)²`, the Hellinger distance; Creedy's (2003) Case A.
+  Weights are always positive but have no upper limit. Formerly `d_and_s_type_a`.
+* `empirical_likelihood`: `-s log(w/s) + w - s`, the Kullback–Leibler distance the
+  other way round, giving `g = 1/(1 - u)` as in pseudo-empirical-likelihood
+  calibration; Creedy's (2003) Case B. Weights are always positive but have no
+  upper limit. Formerly `d_and_s_type_b`.
+
+On real data the unbounded methods can give very large weights; for real surveys,
+`bounded_chi_square` or `bounded_raking` is usually the better choice.
 """
+@enum DistanceFunctionType chi_square bounded_chi_square raking bounded_raking hellinger empirical_likelihood
+
+const BOUNDED_TYPES = (bounded_chi_square, bounded_raking)
 
 """
-Possible distance types; see Creedy.
-"""
-@enum DistanceFunctionType chi_square constrained_chi_square d_and_s_constrained d_and_s_type_a d_and_s_type_b 
+    WeightingError(msg, iterations, residual)
 
-
+Thrown when [`do_reweighting`](@ref) can't find weights that hit the targets. This
+usually means the targets can't be reached with the chosen distance function and
+limits. `iterations` is the number of Newton iterations done; `residual` is the norm
+of the difference between the weighted totals and the targets at that point.
 """
-Damped Newton's method.
-`func( x, data... )` returns `(f, hessian, ok)`, where `f` is the residual we're driving to zero
-and `ok` is false if `x` is outside the domain of the distance function (or gives non-finite values).
-Each full Newton step is halved until it lands inside the domain and reduces `norm(f)`;
-without this the first step (which is always the chi-square solution) can jump past the poles of
-the Deville-Sarndal functions on real datasets and the iterations never recover.
-Stops when `norm(f) <= tol`.
-"""
-function newton!( 
-    x :: Vector, 
-    func :: Function, 
-    tol :: AbstractFloat, 
-    max_iterations :: Integer,
-    data... ) :: Vector
-    f, hessian, ok = func( x, data... )
-    @assert ok "initial point is outside the domain of the distance function"
-    n = 0
-    while norm( f ) > tol
-        n += 1
-        @assert n <= max_iterations "no convergence after $max_iterations iterations; norm(f)=$(norm(f)), tol=$tol"
-        # see: https://live.juliacon.org/talk/RUQAHC
-        prob = LinearProblem( hessian, f )
-        h = solve( prob ).u
-        nf = norm( f )
-        step = 1.0
-        while true
-            trial = x + step*h
-            f_t, hessian_t, ok = func( trial, data... )
-            if ok && norm( f_t ) <= (1.0-1e-4*step)*nf
-                x .= trial
-                f = f_t
-                hessian = hessian_t
-                break
-            end
-            step /= 2
-            @assert step > 1e-12 "line search failed; targets may be infeasible for this distance function and these limits. norm(f)=$nf"
-        end
-    end
-    return x
+struct WeightingError <: Exception
+    msg :: String
+    iterations :: Int
+    residual :: Float64
 end
 
-#
-# Numerical recipes in Pascal ch9 p307-8
-#
-#=
-function newton_oldschool( x::Vector, func::Function, tol, data... )
-    n = 0
-    # println( "initial x = $x")
-    for i in 1:MAX
-        n += 1
-        f, hessian = func( x, data... )
-        errf = sum(abs.(f))
-        if errf < tol
-            break
-        end
-        h = hessian\f
-        errx = sum(abs.(x))
-        # nh = norm(h)
-        println( "norm(h) $errx")
-        x += h
-        if errx < TOL
-            break
-        end
-    end
-    println( "returning x as $x")
-    @assert n < MAX
-    return x
-end
-=#
+Base.showerror( io::IO, e::WeightingError ) = print( io,
+    "WeightingError: ", e.msg,
+    " (after $(e.iterations) iterations; norm of the difference from the targets = $(e.residual))" )
 
-function make_start_stops( nrows::Int, num_threads::Int )::Tuple
-    start = zeros(Int, num_threads)
-    stop = zeros(Int, num_threads)
-    chunk_size = Int(trunc(nrows/num_threads))-1;
-    p = 1;
-    for i in 1:num_threads
-        start[i] = p
-        p = p + chunk_size;
-        if i < num_threads;
-            stop[i] = p;
-        else;
-            stop[i] = nrows; # possibly different number on last thread
-        end;
-        p = p + 1;
-    end;
-    return (start, stop)
+"""
+Converts `data` to a floating-point matrix. `data` can be any `AbstractMatrix` of
+real numbers, or any table that supports the Tables.jl interface (for example a
+DataFrame).
+"""
+function to_matrix( data ) :: AbstractMatrix{<:AbstractFloat}
+    X = if data isa AbstractMatrix
+        data
+    elseif Tables.istable( data )
+        Tables.matrix( data )
+    else
+        throw( ArgumentError( "data must be a matrix or a Tables.jl-compatible table; got a $(typeof(data))" ))
+    end
+    eltype( X ) <: Real || throw( ArgumentError(
+        "data must contain only real numbers (no missing values); its element type is $(eltype(X))" ))
+    return float( X )
+end
+
+"""
+Checks the shapes and values of the inputs, and returns them as floating-point arrays.
+"""
+function check_inputs( data, initial_weights::AbstractVector, target_populations::AbstractVector )
+    X = to_matrix( data )
+    nrows, ncols = size( X )
+    length( initial_weights ) == nrows || throw( DimensionMismatch(
+        "initial_weights has $(length(initial_weights)) entries but data has $nrows rows" ))
+    length( target_populations ) == ncols || throw( DimensionMismatch(
+        "target_populations has $(length(target_populations)) entries but data has $ncols columns" ))
+    all( isfinite, X ) || throw( ArgumentError( "data contains NaN or infinite values" ))
+    all( w -> isfinite( w ) && w >= 0, initial_weights ) || throw( ArgumentError(
+        "initial_weights must all be finite and non-negative" ))
+    all( isfinite, target_populations ) || throw( ArgumentError(
+        "target_populations contains NaN or infinite values" ))
+    return X, float( initial_weights ), float( target_populations )
+end
+
+"""
+Solves `H h = f` for the Newton step. `H` is symmetric positive semidefinite, so try
+Cholesky first. If `H` is singular (for example, two data columns are identical, or
+every row affecting a column is at a bound in the constrained chi-square case), fall
+back to a pivoted QR, which still gives a usable step.
+"""
+function newton_step( H::AbstractMatrix, f::AbstractVector )::Vector{Float64}
+    C = cholesky( Symmetric( H ); check=false )
+    if issuccess( C )
+        return C \ f
+    end
+    return qr( H, ColumnNorm() ) \ f
 end
 
 """
 internal use only. For distance function `functiontype`, returns `(g, dg, ok)`:
-`g` is the ratio final/initial weight for `u = x'λ` (`F(u)` in Deville and Sarndal),
-`dg` its derivative wrt `u`, and `ok` false if `u` is outside the domain of `F`.
+`g` is the ratio final/initial weight for `u = x'λ` (`F(u)` in Deville and Särndal),
+`dg` its derivative with respect to `u`, and `ok` false if `u` is outside the domain
+of `F`.
 """
 function g_and_derivative(
     functiontype :: DistanceFunctionType,
-    u  :: Number,
-    ru :: Number,
-    rl :: Number ) :: Tuple
+    u  :: Real,
+    ru :: Real,
+    rl :: Real ) :: Tuple{Float64, Float64, Bool}
     g = 0.0
     dg = 0.0
     ok = true
     if functiontype == chi_square
         g = 1.0 + u
         dg = 1.0
-    elseif functiontype == constrained_chi_square
-        if( u < ( rl - 1.0 ))
+    elseif functiontype == bounded_chi_square
+        if u < rl - 1.0
             g = rl
-        elseif( u > ( ru - 1.0 ))
+        elseif u > ru - 1.0
             g = ru
         else
             g = 1.0 + u
             dg = 1.0
         end
-    elseif functiontype == d_and_s_type_a
+    elseif functiontype == raking
+        g = exp( u )
+        dg = g
+    elseif functiontype == hellinger
         ok = u < 2.0 # pole at u=2; F isn't monotone beyond it
         g = ( 1.0 - u/2.0 ) ^ ( -2 )
         dg = ( 1.0 - u/2.0 ) ^ ( -3 )
-    elseif functiontype == d_and_s_type_b
+    elseif functiontype == empirical_likelihood
         ok = u < 1.0 # pole at u=1; weights negative beyond it
         g = ( 1.0 - u ) ^ ( -1 )
         dg = ( 1.0 - u ) ^ ( -2 )
-    elseif functiontype == d_and_s_constrained
+    elseif functiontype == bounded_raking
         α = ( ru - rl ) / (( 1.0 - rl )*( ru - 1.0 ))
         au = α*u
         if au > 0 # divide through by exp(αu) so it never overflows
@@ -158,196 +170,158 @@ function g_and_derivative(
         end
         g = clamp( g, rl, ru ) # rounding can push g a hair past the limits
         dg = α*( g - rl )*( ru - g )/( ru - rl )
-    end # function cases
+    end
     return g, dg, ok && isfinite( g ) && isfinite( dg )
 end
 
 """
-internal use only - the function called by `newton`.
+internal use only. At multipliers `λ`, returns `(f, H, g, ok)`: `f` is the targets
+minus the weighted column totals, `H` the matrix of derivatives of the weighted totals
+with respect to `λ`, `g` the ratios final/initial weight, and `ok` false if any row
+is outside the domain of the distance function.
 """
-function compute_f_and_hessian( 
-    λ    :: AbstractVector, 
-    data :: Matrix, 
-    functiontype :: DistanceFunctionType, 
-    initial_weights :: Vector,
-    target_populations :: Vector,
-    ru :: Number,
-    rl :: Number )
-    nrows, ncols = size(data)
-    @assert size(target_populations)[1] == ncols
-    @assert size(λ)[1] == ncols
-    @assert size(initial_weights)[1] == nrows
-    @assert ru >= rl 
-    @assert rl >= 0
-    num_threads = nthreads()
-    # println( "num_threads $num_threads")
-    start,stop = make_start_stops( nrows, num_threads )
-    t_hessian = Array{Matrix{Float64}}(undef, num_threads )
-    t_z = Array{Vector{Float64}}(undef, num_threads ) # FIXME really a vector
-    ok = fill( true, num_threads )
-
-    a = target_populations - (initial_weights'*data)'
-    @threads for thread in 1:num_threads
-        hessian = zeros( ncols, ncols )
-        z = zeros( ncols )
-        for row in start[thread]:stop[thread]
-            rv = view(data,row,:)
-            u = (rv' * λ)
-            g_m1, d_g_m1, row_ok = g_and_derivative( functiontype, u, ru, rl )
-            ok[thread] &= row_ok
-            for col in 1:ncols
-                z[col] += initial_weights[row]*data[row,col]*(g_m1-1.0)
-                ## the hessian
-                for c2 in 1:ncols
-                    zz = initial_weights[row]*data[row,col]*data[row,c2]
-                    hessian[col,c2] += zz*d_g_m1
-                end
-            end # ncols
-        end # obs loop
-        t_z[thread] = z
-        t_hessian[thread] = hessian   
-    end 
-    g_hessian = zeros( ncols, ncols )
-    g_z = zeros( ncols )
-    for i in 1:num_threads
-        g_hessian += t_hessian[i]
-        g_z += t_z[i]
+function evaluate(
+    λ    :: AbstractVector,
+    X    :: AbstractMatrix,
+    functiontype :: DistanceFunctionType,
+    initial_weights :: AbstractVector,
+    target_populations :: AbstractVector,
+    ru :: Real,
+    rl :: Real )
+    u = X*λ
+    g = similar( u )
+    dg = similar( u )
+    ok = true
+    for i in eachindex( u )
+        g[i], dg[i], row_ok = g_and_derivative( functiontype, u[i], ru, rl )
+        ok &= row_ok
     end
-    f = a - g_z
-    # println( "gradient $f")
-    # println( "hessian $g_hessian")
-    return f, g_hessian, all( ok )
-end 
+    f = target_populations .- X'*( initial_weights .* g )
+    H = X'*(( initial_weights .* dg ) .* X )
+    return f, H, g, ok
+end
 
-""""
-Make a weights vector which weights the matrix `data`
-so when summed the col totals sum to `target_populations`
-See the Creedy Paper for `function_type`
-If using one of the constrained types,
-the output weights should be no more than ru*the initial weight,
-no less than rl
-Returns a Dict with :=>weights and some extra info on convergence.
-data : KxJ matrix where k is num observations and J is num constraints;
-see:
-Microdata Adjustment by the Minimum Information Loss Principle Joachim Merz; FFB Discussion Paper No. 10 July 1994
-for a good discussion on how to lay out the dataset
+"""
+    do_reweighting(; data, initial_weights, target_populations, functiontype,
+                     upper_multiple=0.0, lower_multiple=0.0, tol=1e-10,
+                     max_iterations=100) -> Vector{Float64}
 
-`data` : 
-`intial_weights` : K length vector
-`target_populations` - J length vector;
+Returns a vector of weights, as close as possible to `initial_weights` by the measure
+`functiontype` (see [`DistanceFunctionType`](@ref)), such that the weighted column
+totals of `data` equal `target_populations`.
 
-`upper_multiple`
-`lower_multiple` max/min acceptable values of ratio of final_weight/initial_weight (for constrained distance functions)
-`tol` for the root finder, relative to `norm(target_populations)`
-`max_iterations` : for controlling convergence
+* `data`: an `N×K` matrix, or a table (for example a DataFrame), with one row per
+  observation and one column per target. Merz (1994) discusses how to lay it out.
+* `initial_weights`: `N` non-negative initial weights.
+* `target_populations`: `K` target totals.
+* `functiontype`: the distance measure; see [`DistanceFunctionType`](@ref).
+* `lower_multiple`, `upper_multiple`: for the bounded types `bounded_chi_square`
+  and `bounded_raking`, each final weight is kept between `lower_multiple` and
+  `upper_multiple` times its initial weight. Needs `0 ≤ lower_multiple < 1 < upper_multiple`.
+  Ignored for the other types.
+* `tol`: stop when the norm of the difference between the weighted totals and the
+  targets is at most `tol * max(1, norm(target_populations))`.
+* `max_iterations`: the most Newton iterations allowed.
 
-note: chi-square is just there for checking purposes; use `do_chi_square_reweighting` if that's all you need.
+Throws `ArgumentError` or `DimensionMismatch` for bad input, and [`WeightingError`](@ref)
+if no solution is found within `max_iterations`. Narrow limits can make the targets
+impossible to reach; Creedy (2003) section 4.4 has examples.
 
-upper_multiple/lower_multiple max/min acceptable values of ratio of final_weight/initial_weight (for constrained distance functions)
-
+Uses Newton's method, halving the step whenever a full step would leave the domain of
+the distance function or fail to reduce the difference from the targets.
 """
 function do_reweighting(
     ;
-    data,              # either AbstractMatrix or e.g dataframe
-    initial_weights    :: AbstractVector, # a column
-    target_populations :: AbstractVector, # a row
+    data,
+    initial_weights    :: AbstractVector,
+    target_populations :: AbstractVector,
     functiontype       :: DistanceFunctionType,
-    upper_multiple     = 0.0,
-    lower_multiple     = 0.0,
-    tol                = 10^(-10),
-    max_iterations     = 100 )
+    upper_multiple     :: Real = 0.0,
+    lower_multiple     :: Real = 0.0,
+    tol                :: Real = 1e-10,
+    max_iterations     :: Integer = 100 ) :: Vector{Float64}
+    X, w, t = check_inputs( data, initial_weights, target_populations )
+    ru = Float64( upper_multiple )
+    rl = Float64( lower_multiple )
+    if functiontype in BOUNDED_TYPES
+        0.0 <= rl < 1.0 < ru || throw( ArgumentError(
+            "$functiontype needs 0 ≤ lower_multiple < 1 < upper_multiple; got lower_multiple=$rl, upper_multiple=$ru" ))
+        isfinite( ru ) || throw( ArgumentError( "upper_multiple must be finite" ))
+    end
+    tol > 0 || throw( ArgumentError( "tol must be positive; got $tol" ))
+    max_iterations > 0 || throw( ArgumentError( "max_iterations must be positive; got $max_iterations" ))
 
-    @assert isiterabletable(data)||isa(data,AbstractArray)
-    if isiterabletable(data) # if not a matrix, convert to matrix via a dataframe; this should always work regardless of what data actually is. 
-        # see: e.g http://www.david-anthoff.com/jl4ds/stable/tabletraits/
-        data = data |> DataFrame |> Matrix # note FIXME copy not view
-    end
-    nrows, ncols = size( data )
-    @assert ncols == size( target_populations )[1]
-    @assert nrows == size( initial_weights )[1]
-    a = target_populations - (initial_weights'*data)'
-    λ = zeros( ncols )
-    ru = upper_multiple # shorthand
-    rl = lower_multiple
-    if functiontype in [constrained_chi_square, d_and_s_constrained ]
-        @assert rl < 1.0 < ru "need lower_multiple < 1 < upper_multiple; got $rl, $ru"
-    end
-    # tol is relative to the size of the targets
-    λ = newton!( λ, 
-        compute_f_and_hessian, 
-        tol*max( 1.0, norm( target_populations )), 
-        max_iterations,
-        data, 
-        functiontype,
-        initial_weights,
-        target_populations,
-        ru,
-        rl )
-    # println( "final λs=$λ")
-    new_weights = copy(initial_weights)
-    for r in 1:nrows
-        row = view(data,r,:)
-        u = row'*λ
-        g_m1, _, _ = g_and_derivative( functiontype, u, ru, rl )
-        #
-        # Creedy wp 03/17 table 3
-        #
-        new_weights[r] = initial_weights[r]*g_m1
-    end
-    if functiontype in [constrained_chi_square, d_and_s_constrained ]
-     # check the constrainted methods keep things inside ll and ul
-        for r in 1:nrows
-            @assert new_weights[r] <= initial_weights[r]*ru
-            @assert new_weights[r] >= initial_weights[r]*rl
+    λ = zeros( size( X, 2 ))
+    f, H, g, _ = evaluate( λ, X, functiontype, w, t, ru, rl ) # λ = 0 is always inside the domain
+    stop_at = tol * max( 1.0, norm( t ))
+    iterations = 0
+    while norm( f ) > stop_at
+        iterations < max_iterations || throw( WeightingError(
+            "no convergence after $max_iterations iterations; the targets may be unreachable with $functiontype and these limits",
+            iterations, norm( f )))
+        iterations += 1
+        h = newton_step( H, f )
+        nf = norm( f )
+        step = 1.0
+        while true
+            trial = λ .+ step .* h
+            f_t, H_t, g_t, ok = evaluate( trial, X, functiontype, w, t, ru, rl )
+            if ok && norm( f_t ) <= ( 1.0 - 1e-4*step )*nf
+                λ, f, H, g = trial, f_t, H_t, g_t
+                break
+            end
+            step /= 2
+            step > 1e-12 || throw( WeightingError(
+                "line search failed; the targets may be unreachable with $functiontype and these limits",
+                iterations, nf ))
         end
-    end #
-    weighted_totals = (new_weights' * data)'
-    # println( "weighted_totals $weighted_totals")
-    # println( "target_populations $target_populations")
-    @assert isapprox(weighted_totals,target_populations,rtol=0.0001)
-    return new_weights
+    end
+    weights = w .* g
+    check_targets_hit( X, weights, t, stop_at, iterations )
+    return weights
 end
 
+"""
+internal use only. A final check, independent of the solver: recomputes the weighted
+totals from `weights` and throws a [`WeightingError`](@ref) if any is more than
+`allowed` away from its target.
+"""
+function check_targets_hit(
+    X :: AbstractMatrix,
+    weights :: AbstractVector,
+    target_populations :: AbstractVector,
+    allowed :: Real,
+    iterations :: Integer )
+    totals = X'*weights
+    diffs = abs.( totals .- target_populations )
+    worst = argmax( diffs )
+    diffs[worst] <= allowed || throw( WeightingError(
+        "the weighted totals don't match the targets: target $worst is $(target_populations[worst]) but its weighted total is $(totals[worst])",
+        iterations, norm( totals .- target_populations )))
+    return nothing
+end
 
-"
-This is a route-1 approach to Chi-square reweighting.
-The iterative main method should produce identical results
-when method=chi_square. This is kept here mainly for testing.
-Note the weights can be negative.
-See the Creedy Papers.
-"
+"""
+    do_chi_square_reweighting(data, initial_weights, target_populations) -> Vector{Float64}
+
+Chi-square reweighting by its closed-form solution (Creedy 2003, section 2).
+[`do_reweighting`](@ref) with `functiontype=chi_square` gives the same weights; this is
+kept mainly for testing. The weights can be negative.
+
+Throws a [`WeightingError`](@ref) if any weighted total misses its target by more than
+`1e-6 * max(1, norm(target_populations))`. That can happen if the data has repeated
+columns whose targets aren't consistent with each other.
+"""
 function do_chi_square_reweighting(
     data,
-    initial_weights    :: AbstractVector, # a row
-    target_populations :: AbstractVector ) :: Vector
-    @assert isiterabletable(data)||isa(data,AbstractArray)
-    # not needed?
-    if isiterabletable(data) # if not a matrix, convert to matrix via a dataframe; this should always work regardless of what data actually is. 
-        # see: e.g http://www.david-anthoff.com/jl4ds/stable/tabletraits/
-        data = data |> DataFrame |> Matrix # note FIXME copy not view
-    end
-
-    nrows = size( data )[1]
-    ncols = size( data )[2]
-
-    row = zeros( ncols )
-    populations = zeros( ncols )
-    λ  = zeros( ncols)
-    weights = zeros( nrows )
-    m = zeros( ncols, ncols )
-    for r in 1:nrows
-        row = view(data,r,:)
-        m += initial_weights[r]*(row*row')
-        for c in 1:ncols
-            populations[c] += (row[c]*initial_weights[r])'
-        end
-    end
-    λ = (m^-1)*(target_populations-populations)
-    for r in 1:nrows
-        row = data[r,:]
-        weights[r] = initial_weights[r]*(1.0 + (row'*λ)[1])
-    end
-    return weights;
+    initial_weights    :: AbstractVector,
+    target_populations :: AbstractVector ) :: Vector{Float64}
+    X, w, t = check_inputs( data, initial_weights, target_populations )
+    M = X'*( w .* X )
+    λ = newton_step( M, t .- X'*w )
+    weights = w .* ( 1.0 .+ X*λ )
+    check_targets_hit( X, weights, t, 1e-6 * max( 1.0, norm( t )), 1 )
+    return weights
 end
 
-end # package
+end # module

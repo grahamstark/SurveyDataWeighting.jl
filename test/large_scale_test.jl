@@ -55,12 +55,11 @@ TARGETS = [
     127_307, # 50 - AA - in receipt
     431_461 ] # 51 PIP or DLA
 
-data = readdlm( "../data/scotmat.csv")
-datadf = DataFrame( data, :auto )
+frs_data = readdlm( joinpath( @__DIR__, "..", "data", "scotmat.csv" ))
 
 @testset "Weighting Tests using 2018 Scottish FRS Subset" begin
 
-    nr,nc = size(data)
+    nr,nc = size(frs_data)
 
     @test nc == size(TARGETS)[1]
 
@@ -68,41 +67,29 @@ datadf = DataFrame( data, :auto )
 
     initial_weights = ones(nr)*hhlds_in_popn/nr
     @test sum(initial_weights) ≈ hhlds_in_popn
-    initial_weighted_popn = (initial_weights' * data)'
-    println( "initial-weighted_popn vs targets" )
-    for c in 1:nc
-        diffpc = 100*(initial_weighted_popn[c]-TARGETS[c])/TARGETS[c]
-        println( "$c $(TARGETS[c]) $(initial_weighted_popn[c]) $diffpc%")
-    end
 
-    wchi = do_chi_square_reweighting( data, initial_weights, TARGETS )
-    println( "direct chi-square results $(wchi[1:10])")
-
-    weighted_popn_chi = (wchi' * data)'
-    # println( "wchisq; got $weighted_popn_chi")
+    wchi = do_chi_square_reweighting( frs_data, initial_weights, TARGETS )
+    weighted_popn_chi = (wchi' * frs_data)'
     @test weighted_popn_chi ≈ TARGETS
 
     lower_multiple = 0.25
     upper_multiple = 4.80
     for m in instances( DistanceFunctionType )
-      println( "on method $m")
       weights = do_reweighting(
-            data               = data,
+            data               = frs_data,
             initial_weights    = initial_weights,
             target_populations = TARGETS,
             functiontype       = m,
             lower_multiple     = lower_multiple,
             upper_multiple     = upper_multiple )
-      println( "results for method $m = $(weights[1:10])" )
-      weighted_popn = (weights' * data)'
-      println( "weighted_popn = $weighted_popn" )
+      weighted_popn = (weights' * frs_data)'
       @test weighted_popn ≈ TARGETS
       if m != chi_square
          @test all( weights .> 0.0 )
       else
          @test weights ≈ wchi # chisq the direct way should match chisq the iterative way
       end
-      if m in [constrained_chi_square, d_and_s_constrained ]
+      if m in [bounded_chi_square, bounded_raking ]
          # check the constrainted methods keep things inside ll and ul
          @test all( weights .<= initial_weights .* upper_multiple )
          @test all( weights .>= initial_weights .* lower_multiple )

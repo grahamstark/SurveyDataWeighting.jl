@@ -4,7 +4,7 @@ using Documenter
 makedocs(;
     modules=[SurveyDataWeighting],
     authors="Graham Stark",
-    repo="https://github.com/grahamstark/SurveyDataWeighting.jl/blob/{commit}{path}#L{line}",
+    repo=Remotes.GitHub("grahamstark", "SurveyDataWeighting.jl"),
     sitename="SurveyDataWeighting.jl",
     format=Documenter.HTML(;
         prettyurls=get(ENV, "CI", "false") == "true",
@@ -18,4 +18,5 @@ makedocs(;
 
 deploydocs(;
     repo="github.com/grahamstark/SurveyDataWeighting.jl",
+    devbranch="master",
 )
